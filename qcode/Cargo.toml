@@ -1,0 +1,16 @@
+[package]
+name = "qcode"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal terminal coding agent for an OpenAI-compatible llama.cpp server (Qwen4 on the dell)"
+
+[dependencies]
+ureq = { version = "2", default-features = false, features = ["json"] }
+serde_json = "1"
+rustyline = { version = "14", default-features = false, features = ["with-file-history"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+codegen-units = 1
