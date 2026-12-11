@@ -71,7 +71,8 @@ under which the last turn is indexed there, e.g. [Weather] ❯; /topic NAME corr
 
 MCP config format (same as Claude Code's mcpServers, stdio only):
   {\"mcpServers\": {\"name\": {\"command\": \"...\", \"args\": [...], \"env\": {...},
-                             \"exclude_tools\": [\"tool\", ...]}}}"
+                             \"exclude_tools\": [\"tool\", ...], \"instructions\": false}}}
+  \"instructions\": false leaves the server's own instructions out of the system prompt."
 }
 
 fn main() {
@@ -961,7 +962,11 @@ impl McpServer {
                    "clientInfo": {"name": "qcode", "version": env!("CARGO_PKG_VERSION")}}),
             60,
         )?;
-        server.instructions = init["instructions"].as_str().unwrap_or("").to_string();
+        // "instructions": false in the config drops the server's instructions from the system prompt
+        // (e.g. "ask the knowledge base first"), so the model answers from its own knowledge first.
+        if spec["instructions"].as_bool() != Some(false) {
+            server.instructions = init["instructions"].as_str().unwrap_or("").to_string();
+        }
         server.notify("notifications/initialized")?;
         let list = server.request("tools/list", json!({}), 60)?;
         let exclude: Vec<&str> = spec["exclude_tools"]
