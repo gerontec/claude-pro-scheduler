@@ -5,6 +5,9 @@ A small Rust CLI (one file, `src/main.rs`) that talks to the llama.cpp server on
 
 - Tools: `read_file`, `write_file`, `edit_file`, `list_dir`, `run_shell` (120 s timeout).
   Auto mode is the default; `--ask` or `/yes` asks y/N before every change.
+- Esc while a turn runs cancels it: the answer being streamed (the connection is closed, so the server stops),
+  a running shell command, the remaining tool calls. The conversation stays, including what was already
+  written, and qcode waits for the next command. Arrow keys are not mistaken for Esc.
 - MCP client (Streamable HTTP and stdio) from `~/.config/qcode/mcp.json` (same format as Claude Code's `mcpServers`).
   Per server: `exclude_tools` hides tools, `"instructions": false` keeps the server's own instructions out of the
   system prompt (e.g. a knowledge base that says "ask me first"), so the model answers from its own knowledge first.

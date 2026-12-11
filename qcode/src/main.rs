@@ -12,9 +12,9 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,69 @@ const DEFAULT_URL: &str = "http://192.168.5.23:8082/v1";
 const MAX_TOOL_OUTPUT: usize = 20_000;
 const MAX_STEPS: usize = 40;
 const SHELL_TIMEOUT_SECS: u64 = 120;
+const CANCELLED: &str = "cancelled by the user (Esc)";
+
+// Esc cancels the running turn (the answer being streamed, a running shell command, the remaining
+// tool calls), like in Claude Code. A watcher thread reads the terminal while a turn runs.
+static CANCEL: AtomicBool = AtomicBool::new(false);
+/// What the model had already written when Esc came; it stays in the conversation.
+static PARTIAL: Mutex<String> = Mutex::new(String::new());
+static WATCH: Mutex<Option<(Arc<AtomicBool>, thread::JoinHandle<()>)>> = Mutex::new(None);
+
+fn cancelled() -> bool {
+    CANCEL.load(Ordering::SeqCst)
+}
+
+/// Watches the terminal for a lone Esc. An arrow key also starts with Esc but sends more bytes at
+/// once; those are ignored. Canonical mode and echo are off while it runs, Ctrl-C still works.
+fn esc_watch_start() {
+    if unsafe { libc::isatty(0) } != 1 {
+        return;
+    }
+    let mut guard = WATCH.lock().unwrap();
+    if guard.is_some() {
+        return;
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let handle = thread::spawn(move || {
+        let mut old: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(0, &mut old) } != 0 {
+            return;
+        }
+        let mut raw = old;
+        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+        raw.c_cc[libc::VMIN] = 0;
+        raw.c_cc[libc::VTIME] = 0;
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw) };
+        let mut buf = [0u8; 32];
+        while !stop2.load(Ordering::SeqCst) {
+            let mut p = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+            if unsafe { libc::poll(&mut p, 1, 100) } <= 0 {
+                continue;
+            }
+            let n = unsafe { libc::read(0, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n == 1 && buf[0] == 0x1b {
+                let mut p2 = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+                if unsafe { libc::poll(&mut p2, 1, 40) } > 0 {
+                    let _ = unsafe { libc::read(0, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+                    continue; // an escape sequence, not a lone Esc
+                }
+                CANCEL.store(true, Ordering::SeqCst);
+            }
+        }
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, &old) };
+    });
+    *guard = Some((stop, handle));
+}
+
+fn esc_watch_stop() {
+    let taken = WATCH.lock().unwrap().take();
+    if let Some((stop, handle)) = taken {
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+    }
+}
 
 const DIM: &str = "\x1b[2m";
 const RESET: &str = "\x1b[0m";
@@ -65,6 +128,7 @@ usage: qcode [options] [prompt...]
 
 With a prompt, qcode runs that one task and exits; without, it starts a REPL.
 REPL commands: /help /clear /compact /yes (toggle auto mode) /think /mcp /topic [new topic] /exit
+Esc while a turn runs cancels it (the answer, a running shell command, the remaining tool calls).
 
 If the server is the logging proxy on the dell (wagodb.llm_openhandlog), the prompt shows the English topic
 under which the last turn is indexed there, e.g. [Weather] ❯; /topic NAME corrects it.
@@ -166,7 +230,7 @@ fn system_message(cfg: &Config) -> Value {
 fn repl(cfg: &mut Config, messages: &mut Vec<Value>) {
     let model = server_model(cfg).unwrap_or_else(|| "?".into());
     println!(
-        "{BOLD}qcode{RESET} · {} · {} · ctx {}k · {}\n{DIM}/help for commands, Ctrl-D to quit{RESET}",
+        "{BOLD}qcode{RESET} · {} · {} · ctx {}k · {}\n{DIM}/help for commands, Esc cancels a turn, Ctrl-D to quit{RESET}",
         cfg.base_url,
         model,
         cfg.n_ctx.get() / 1000,
@@ -264,8 +328,14 @@ fn repl(cfg: &mut Config, messages: &mut Vec<Value>) {
             _ => {}
         }
         messages.push(json!({"role": "user", "content": input}));
-        if let Err(e) = run_turn(cfg, messages) {
-            eprintln!("{RED}error: {e}{RESET}");
+        CANCEL.store(false, Ordering::SeqCst);
+        esc_watch_start();
+        let result = run_turn(cfg, messages);
+        esc_watch_stop();
+        match result {
+            Err(e) if e == CANCELLED => println!("\n{YELLOW}■ {CANCELLED}{RESET}"),
+            Err(e) => eprintln!("{RED}error: {e}{RESET}"),
+            Ok(()) => {}
         }
         // the proxy keys the topic by the last user message of the request (after a compaction not the input)
         last_prompt = messages
@@ -432,8 +502,23 @@ fn run_turn(cfg: &Config, messages: &mut Vec<Value>) -> Result<(), String> {
         if n_ctx > 0 && cfg.ctx_used.get() as f64 > cfg.compact_at * n_ctx as f64 {
             compact(cfg, messages, step > 0)?;
         }
+        if cancelled() {
+            return Err(CANCELLED.into());
+        }
         let reply = match chat(cfg, messages) {
             Ok(r) => r,
+            Err(e) if e == CANCELLED => {
+                // the context stays: the part already written plus a note, so user/assistant still
+                // alternate and the next command continues the same conversation
+                let partial = std::mem::take(&mut *PARTIAL.lock().unwrap());
+                let text = if partial.trim().is_empty() {
+                    "[answer cancelled by the user]".to_string()
+                } else {
+                    format!("{partial}\n[answer cancelled by the user]")
+                };
+                messages.push(json!({"role": "assistant", "content": text}));
+                return Err(e);
+            }
             Err(e) if is_context_overflow(&e) && cfg.compact_at <= 1.0 => {
                 eprintln!("{YELLOW}context full, compacting and retrying{RESET}");
                 compact(cfg, messages, step > 0)?;
@@ -450,11 +535,19 @@ fn run_turn(cfg: &Config, messages: &mut Vec<Value>) -> Result<(), String> {
             let id = call["id"].as_str().unwrap_or("").to_string();
             let name = call["function"]["name"].as_str().unwrap_or("").to_string();
             let raw_args = call["function"]["arguments"].as_str().unwrap_or("{}");
-            let result = match serde_json::from_str::<Value>(raw_args) {
-                Ok(args) => execute_tool(cfg, &name, &args),
-                Err(e) => format!("error: tool arguments are not valid JSON ({e}): {raw_args}"),
+            // every call needs a result, also those skipped after Esc
+            let result = if cancelled() {
+                CANCELLED.to_string()
+            } else {
+                match serde_json::from_str::<Value>(raw_args) {
+                    Ok(args) => execute_tool(cfg, &name, &args),
+                    Err(e) => format!("error: tool arguments are not valid JSON ({e}): {raw_args}"),
+                }
             };
             messages.push(json!({"role": "tool", "tool_call_id": id, "content": result}));
+        }
+        if cancelled() {
+            return Err(CANCELLED.into());
         }
     }
     Err(format!("stopped after {MAX_STEPS} tool steps"))
@@ -491,7 +584,19 @@ fn chat(cfg: &Config, messages: &[Value]) -> Result<Value, String> {
             other => format!("request failed: {other}"),
         })?;
 
-    let reader = BufReader::new(resp.into_reader());
+    // the stream is read in a thread; dropping the receiver on Esc ends it, which closes the
+    // connection, and the server stops generating
+    let (tx, rx) = channel::<Result<String, String>>();
+    let body_reader = resp.into_reader();
+    thread::spawn(move || {
+        for line in BufReader::new(body_reader).lines() {
+            let line = line.map_err(|e| format!("stream error: {e}"));
+            let failed = line.is_err();
+            if tx.send(line).is_err() || failed {
+                break;
+            }
+        }
+    });
     let mut content = String::new();
     let mut calls: Vec<(String, String, String)> = Vec::new(); // id, name, arguments
     let mut in_reasoning = false;
@@ -500,8 +605,24 @@ fn chat(cfg: &Config, messages: &[Value]) -> Result<Value, String> {
     let started = Instant::now();
     let mut out = io::stdout();
 
-    for line in reader.lines() {
-        let line = line.map_err(|e| format!("stream error: {e}"))?;
+    loop {
+        let line = match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(l) => l?,
+            Err(RecvTimeoutError::Timeout) => {
+                if cancelled() {
+                    print!("{RESET}");
+                    *PARTIAL.lock().unwrap() = content.clone();
+                    return Err(CANCELLED.into());
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        if cancelled() {
+            print!("{RESET}");
+            *PARTIAL.lock().unwrap() = content.clone();
+            return Err(CANCELLED.into());
+        }
         let Some(data) = line.strip_prefix("data:") else { continue };
         let data = data.trim();
         if data == "[DONE]" {
@@ -773,9 +894,15 @@ fn tool_run_shell(cfg: &Config, args: &Value) -> Result<String, String> {
     let err_t = thread::spawn(move || read_all(stderr));
     let deadline = Instant::now() + Duration::from_secs(timeout);
     let mut timed_out = false;
+    let mut user_cancel = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
+            Ok(None) if cancelled() => {
+                let _ = child.kill();
+                user_cancel = true;
+                break child.wait().ok();
+            }
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 timed_out = true;
@@ -792,6 +919,9 @@ fn tool_run_shell(cfg: &Config, args: &Value) -> Result<String, String> {
     let mut result = format!("exit code: {code}\n");
     if timed_out {
         result.push_str(&format!("(killed after {timeout} s timeout)\n"));
+    }
+    if user_cancel {
+        result.push_str(&format!("({CANCELLED}: the command was killed)\n"));
     }
     if !out.is_empty() {
         result.push_str(&format!("stdout:\n{out}\n"));
@@ -825,8 +955,11 @@ fn confirm(cfg: &Config, question: &str) -> bool {
     }
     print!("{YELLOW}{question} [y/N]{RESET} ");
     let _ = io::stdout().flush();
+    esc_watch_stop(); // the watcher must not take the answer
     let mut answer = String::new();
-    if io::stdin().read_line(&mut answer).is_err() {
+    let read = io::stdin().read_line(&mut answer);
+    esc_watch_start();
+    if read.is_err() {
         return false;
     }
     matches!(answer.trim().to_lowercase().as_str(), "y" | "yes" | "j" | "ja")
