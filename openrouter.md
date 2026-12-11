@@ -103,20 +103,22 @@ GET   /api/batch/api.php?list=1   Recent jobs (optional: &status=queued&limit=20
 
 ---
 
-## Sub-Agent Context — Infrastructure Table
+## Sub-Agent Context — Machine List
 
-Every job automatically receives two context blocks prepended to the user prompt:
+Every job automatically receives one context block prepended to the user
+prompt, taken from the knowledge base (`wissen/geraete.md`, refreshed daily
+at 04:10). Until 18.09.2026 there were two blocks fed from the tables
+`ki_localhost_cache` and `ki_infrastructure`; both failed on every job — the
+first table never existed, the second was queried with column names it does
+not have. The tables are gone, a dump is kept at
+`/home/gh/backup/ki_tabellen_20260918.sql.gz`.
 
 ```
-## Batch-Server localhost (ki_localhost_cache)
-- system / hostname: pve
-- memory / ram_total: 62 GiB
-- openrouter / balance_usd: 9.9968
-…
-
-## Netzwerk-Infrastruktur (ki_infrastructure)
-**192.168.178.43** (koditv.fritz.box) → Sharp 4K Android TV — Kodi 21 | Ports: 8022,8080
-**192.168.178.218** (pi.fritz.box) → Raspberry Pi — Asterisk SIP, MQTT | Ports: 22,1883
+## Rechner, Adressen und Zwecke (Wissensbasis)
+## kellertreppe - 192.168.178.218
+- Weitere Adressen: 10.8.0.6
+- SSH: pi@192.168.178.218 (bestaetigt)
+- Zweck: Raspberry Pi im LAN: Heizung, MQTT, Zaehler
 …
 
 ---
@@ -126,16 +128,20 @@ Every job automatically receives two context blocks prepended to the user prompt
 **Deadline:** 2026-04-04 (noch ca. 6h) – gründlich und kostensparend arbeiten.
 ```
 
-Sub-agents use `ki_infrastructure` for accurate IP/hostname references — never invent IPs.
-The context blocks are **byte-for-byte identical** across jobs, maximising prompt cache hits.
+Sub-agents use that list for accurate IP/hostname references — never invent IPs.
+The block is **byte-for-byte identical** across jobs, maximising prompt cache hits.
+Local models additionally have `wissen_suchen` (knowledge base) and `db_frage`
+(read-only SQL) as tools; remote models have neither, which is why the list
+travels in the prompt.
 
 ---
 
 ## Prompt Caching
 
 OpenRouter caches identical prompt prefixes server-side automatically.
-The shared context prefix (ki_localhost_cache + ki_infrastructure) is typically
-**7,000–12,000 tokens** and produces cache hits from the second job onward.
+The shared context prefix (machine list) is around **500 tokens** (measured
+1,894 characters on 18.09.2026) and produces cache hits from the second job
+onward. It used to be 7,000–12,000 tokens — of tables that no longer exist.
 
 **System prompt is kept stable** (no per-job data) so it is also cached.
 Deadline and job-specific info are appended at the end of the user message only.
@@ -164,7 +170,9 @@ Benchmark result from 2026-04-04 (Job #37, xiaomi vs Job #38, haiku):
 After every job the poller fetches `/api/v1/credits` from OpenRouter and:
 
 1. Logs to stderr: `OpenRouter Guthaben: $9.9968 (von $10.00 total, $0.003201 verbraucht)`
-2. Persists to `ki_localhost_cache` (category `openrouter`):
+2. Formerly persisted to `ki_localhost_cache` (category `openrouter`) — that
+   table was dropped on 18.09.2026 and the persistence removed with it. The
+   values below only ever reached the log:
 
 | label | example value |
 |---|---|
@@ -174,7 +182,9 @@ After every job the poller fetches `/api/v1/credits` from OpenRouter and:
 | `last_job_id` | `37` |
 | `last_updated` | `2026-04-04 17:31:53` |
 
-The balance is visible in the context of all subsequent jobs via `ki_localhost_cache`.
+The balance is only in the poller log (`/tmp/batch-poller.log`). Note that
+`/api/v1/credits` has been answering HTTP 403 since at least 18.09.2026 — the
+key appears to have expired.
 
 ---
 

@@ -87,8 +87,10 @@ done; wait
 
 ## Sub-Agent-Kontext (automatisch injiziert)
 
-Jeder Job erhält als Prefix: ki_localhost_cache (System) + ki_infrastructure (Netzwerk).
+Jeder Job erhält als Prefix die Rechnerliste aus der Wissensbasis
+(wissen/geraete.md): Adressen, Aliase, SSH-Nutzer, Zweck.
 Sub-Agents kennen alle Geräte-IPs — müssen nicht im Prompt angegeben werden.
+Lokale Modelle können mit wissen_suchen und db_frage selbst nachschlagen.
 
 ## Wann NICHT delegieren
 

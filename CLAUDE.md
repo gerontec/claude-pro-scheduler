@@ -108,12 +108,21 @@ wait
 
 ## Sub-Agent-Kontext (automatisch injiziert)
 
-Jeder Job erhält automatisch als Prompt-Prefix:
-- **`ki_localhost_cache`** — aktueller Systemzustand (RAM, Disk, OpenRouter-Guthaben)
-- **`ki_infrastructure`** — alle Netzwerkgeräte mit IP, Ports, Zweck
+Jeder Job erhält automatisch als Prompt-Prefix die Rechnerliste aus der
+Wissensbasis (`wissen/geraete.md`): Adressen, Aliase, SSH-Nutzer und Zweck.
 
 Sub-Agents können daher direkt auf Geräte referenzieren (z. B. Kodi TV = `192.168.178.43`,
 MQTT-Broker = `192.168.178.218:1883`) ohne dass du die IPs im Prompt angeben musst.
+
+Lokale Modelle haben zusätzlich zwei Werkzeuge: **`wissen_suchen`** durchsucht
+die Wissensbasis (Netzinventur der vier Netze, Dienste und Crontabs von vier
+Rechnern, Tabellenschemata, Notizen — täglich um 04:10 nachgeführt),
+**`db_frage`** stellt lesende SQL-Abfragen an wagodb.
+
+Die früher hier genannten Tabellen `ki_localhost_cache` und
+`ki_infrastructure` gibt es seit dem 18.09.2026 nicht mehr; ihr Inhalt ist in
+die Wissensbasis gewandert. Ein Dump liegt unter
+`/home/gh/backup/ki_tabellen_20260918.sql.gz`.
 
 ---
 
@@ -128,11 +137,13 @@ MQTT-Broker = `192.168.178.218:1883`) ohne dass du die IPs im Prompt angeben mus
 
 ## OpenRouter-Guthaben
 
-Aktueller Stand in MariaDB:
+Steht im Protokoll des Pollers, nicht mehr in der Datenbank — die Tabelle
+`ki_localhost_cache` ist abgebaut:
 ```bash
-mysql -u gh -pa12345 wagodb \
-  -e "SELECT label, value FROM ki_localhost_cache WHERE category='openrouter' ORDER BY label"
+grep "OpenRouter Guthaben" /tmp/batch-poller.log | tail -3
 ```
+Stand 18.09.2026 antwortet die Guthaben-Schnittstelle allerdings mit
+HTTP 403; der Schlüssel dürfte abgelaufen sein.
 
 ---
 

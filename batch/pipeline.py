@@ -31,7 +31,7 @@ PLAN_DIR = '/var/www/html/api/batch/doc'
 class PhaseContext:
     job:        JobRecord
     plan_path:  str
-    infra:      str = ''      # Infrastruktur-Kontext (ki_localhost_cache + ki_infrastructure)
+    infra:      str = ''      # Rechnerliste aus der Wissensbasis (geraete.md)
     plan:       str = ''      # Inhalt der Plan-Datei (nach Planner befüllt)
     step_count: int = 3       # Anzahl Schritte (nach Planner gesetzt, steuert Executor max_iter)
     total_in:   int = 0

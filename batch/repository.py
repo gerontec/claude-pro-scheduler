@@ -328,45 +328,41 @@ class JobRepository:
         if now - self._ctx_cache['ts'] < CONTEXT_CACHE_TTL and self._ctx_cache['data']:
             return self._ctx_cache['data']
 
+        # ki_localhost_cache und ki_infrastructure sind am 18.09.2026
+        # abgebaut worden; die Geraeteliste steht in der Wissensbasis.
+        # Der Rueckgabewert bleibt ein Zweitupel, damit die Aufrufer
+        # unveraendert bleiben - der erste Teil ist jetzt immer leer.
+        #
+        # Das except ist neu und keine Zierde: hier stand try/finally ohne
+        # except. Eine fehlende Tabelle haette den ganzen Auftrag
+        # abgebrochen, statt nur den Kontext ausfallen zu lassen.
         localhost_text = ''
         infra_text = ''
         conn = get_connection()
         try:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT category,label,value FROM ki_localhost_cache "
-                    "ORDER BY category,label"
+                    "SELECT c.text FROM vec_chunk c"
+                    " JOIN vec_dokument d ON d.id = c.dokument_id"
+                    " JOIN vec_quelle   q ON q.id = d.quelle_id"
+                    " WHERE q.name='notizen' AND d.pfad='geraete.md'"
+                    "   AND d.entfernt=0 ORDER BY c.nr"
                 )
                 rows = cur.fetchall()
             if rows:
-                lines = ['## Batch-Server localhost (ki_localhost_cache)', '']
-                cat = None
-                for r in rows:
-                    if r['category'] != cat:
-                        cat = r['category']
-                        lines.append(f"\n### {cat}")
-                    lines.append(f"- **{r['label']}**: {r['value']}")
-                localhost_text = '\n'.join(lines)
-
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT ip_address,hostname,network_range,open_ports,"
-                    "services,device_purpose,os_guess FROM ki_infrastructure "
-                    "ORDER BY network_range,ip_address"
-                )
-                rows = cur.fetchall()
-            if rows:
-                lines = ['## Netzwerk-Infrastruktur (ki_infrastructure)', '']
-                for r in rows:
-                    p = [f"**{r['ip_address']}**"]
-                    if r['hostname']:      p.append(f"({r['hostname']})")
-                    if r['network_range']: p.append(f"[{r['network_range']}]")
-                    if r['device_purpose']:p.append(f"→ {r['device_purpose']}")
-                    if r['open_ports']:    p.append(f"| Ports: {r['open_ports']}")
-                    if r['services']:      p.append(f"| Services: {r['services']}")
-                    if r['os_guess']:      p.append(f"| OS: {r['os_guess']}")
-                    lines.append('  '.join(p))
-                infra_text = '\n'.join(lines)
+                roh = '\n'.join(r['text'] for r in rows)
+                zeilen, im_block = [], False
+                for z in roh.splitlines():
+                    if z.lstrip().startswith('```'):
+                        im_block = not im_block
+                        continue
+                    if not im_block:
+                        zeilen.append(z)
+                infra_text = ('## Rechner, Adressen und Zwecke '
+                              '(Wissensbasis)\n'
+                              + '\n'.join(zeilen).strip())
+        except Exception as e:
+            print(f"Geraetekontext nicht lesbar: {e}")
         finally:
             release_connection(conn)
 
@@ -375,21 +371,17 @@ class JobRepository:
 
     def save_openrouter_balance(self, job_id, remaining, total, used):
         db = get_connection()
+        # Hier stand ein INSERT nach ki_localhost_cache. Die Tabelle ist am
+        # 18.09.2026 abgebaut worden, und der Zweck war ohnehin dahin: der
+        # Kontextblock, der den Stand anzeigen sollte, scheiterte an
+        # derselben fehlenden Tabelle. Die Zahl steht im Protokoll.
+        #
+        # Die Verbindung wird trotzdem geholt und wieder freigegeben - die
+        # Methode bleibt in Form und Vertrag, damit die Aufrufer
+        # unveraendert bleiben.
         try:
-            with db.cursor() as cur:
-                for lbl, val in [
-                    ('balance_usd', f"{remaining:.6f}"),
-                    ('total_credits_usd', f"{total:.2f}"),
-                    ('total_usage_usd', f"{used:.6f}"),
-                    ('last_job_id', str(job_id)),
-                ]:
-                    cur.execute(
-                        "INSERT INTO ki_localhost_cache (category,label,value) "
-                        "VALUES ('openrouter',%s,%s) "
-                        "ON DUPLICATE KEY UPDATE value=%s, updated_at=NOW()",
-                        (lbl, val, val)
-                    )
-            db.commit()
+            print(f"OpenRouter Guthaben nach Auftrag {job_id}: "
+                  f"${remaining:.4f} (von ${total:.2f}, ${used:.6f} genutzt)")
         finally:
             release_connection(db)
 

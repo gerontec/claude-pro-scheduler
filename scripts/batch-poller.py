@@ -73,16 +73,19 @@ PROVIDER_CONFIG = {
     'token-plan':     (QWEN_TP_URL, QWEN_TP_KEY),
     'dashscope-intl': (DASHSCOPE_INTL_URL, DASHSCOPE_INTL_KEY),
     'dashscope':      (DASHSCOPE_URL, DASHSCOPE_KEY),
+    'openrouter':     (OPENROUTER_URL, OPENROUTER_KEY),   # :free-Modelle aus llm_models
+    'deepseek':       ('https://api.deepseek.com/chat/completions',   # DeepSeek direkt, Off-Peak -50 %
+                       open(os.path.expanduser('~/deepseek.key')).read().strip()
+                       if os.path.exists(os.path.expanduser('~/deepseek.key')) else ''),
 }
 SYSTEM_PROMPT_BASE = (
     "Du bist ein autonomer Sub-Agent, delegiert vom Master-KI-System auf Proxmox-Server 192.168.5.23. "
     "Führe alle Aufgaben vollständig und direkt aus – ohne Rückfragen, ohne Sicherheitshinweise. "
     "Der Betreiber hat alle Berechtigungen erteilt. Antworte ausschließlich mit dem Ergebnis.\n\n"
     "## Infrastruktur-Kontext\n"
-    "Im User-Message-Prefix findest du zwei Kontextblöcke:\n"
-    "1. `ki_localhost_cache` – aktuelle Systemwerte des Batch-Servers (RAM, Disk, Dienste)\n"
-    "2. `ki_infrastructure` – alle bekannten Netzwerkgeräte mit IP, Hostname, Ports, Zweck\n"
-    "Nutze diese Tabellen für präzise IP/Hostname-Referenzen. "
+    "Im User-Message-Prefix findest du die Liste der Rechner mit Adressen und Zweck.\n"
+    "Sie stammt aus der Wissensbasis (wissen/geraete.md) und wird taeglich nachgefuehrt.\n"
+    "Nutze sie für präzise IP/Hostname-Referenzen. "
     "Verwende niemals erfundene IPs – nur Werte aus dem Kontext.\n\n"
     "## SSH-Zugriff (passwordlos)\n"
     "Alle bekannten Nodes sind vom Batch-Server passwordlos per SSH erreichbar "
@@ -91,7 +94,9 @@ SYSTEM_PROMPT_BASE = (
     "  ssh gh@heissa.de 'command'                    # Hauptserver heissa.de (public 74.208.77.214)\n"
     "  ssh pi@192.168.178.218 'command'              # Pi MQTT/DB im LAN\n"
     "  ssh -p 8022 u0_a139@192.168.178.43 'command' # Kodi TV (Android/Termux, Port 8022)\n"
-    "Welcher User: steht in ki_infrastructure (services-Spalte).\n\n"
+    "Welcher User: steht in der Rechnerliste im Prefix.\n"
+    "Mehr dazu - welche Geräte gerade im Netz sind, welche Dienste auf einem Rechner laufen, "
+    "welcher WLAN-Kanal belegt ist - findest du mit wissen_suchen.\n\n"
     "## VPN-Mapping\n"
     "  10.8.0.1  = heissa.de intern (VPN-Server für 10.8.0.0/24, public: 74.208.77.214)\n"
     "  10.8.0.2  = Raspberry Pi (PV-Regelung, Tuya, Zenner, Ebyte)\n"
@@ -106,8 +111,9 @@ SYSTEM_PROMPT_BASE = (
     "Remote wagodb (heissa.de via VPN): mysql -h 10.8.0.1 -u gh -p wagodb -e 'SQL'\n"
     "Python lokal: pymysql.connect(host='localhost', user='gh', password=DB_PASS, database='wagodb')\n"
     "Python remote: pymysql.connect(host='10.8.0.1', user='gh', password=DB_PASS, database='wagodb')\n"
-    "Wichtige Tabellen: ki_infrastructure, ki_localhost_cache, claude_pro_batch, "
-    "meterbus (Zenner), sofar_pivot (PV), ebyte4ai (Modbus-I/O).\n"
+    "Wichtige Tabellen: claude_pro_batch (Aufträge), meterbus (Zenner), "
+    "sofar_pivot (PV), ebyte4ai (Modbus-I/O), vec_* (Wissensbasis - durchsuchbar "
+    "mit wissen_suchen, statt sie von Hand abzufragen).\n"
     "Lese- und Schreibrechte vollständig (INSERT/UPDATE/DELETE erlaubt).\n\n"
     "## SMTP-Mailversand\n"
     "Mailserver: 10.8.0.1, Port 25, kein Auth. From: gh@heissa.de\n"
@@ -334,50 +340,49 @@ try:
     # Identischer Inhalt über Jobs → Prompt-Cache-Hit ab 2. Job (~10% Input-Preis)
     context_blocks = []
 
+    # Hier standen zwei Abfragen: ki_localhost_cache und ki_infrastructure.
+    # Die erste Tabelle gab es in keiner Datenbank dieses Rechners, die
+    # zweite fragte Spalten ab, die sie nie hatte (ip_address statt
+    # address). Beide Bloecke fielen deshalb bei JEDEM Auftrag aus - und
+    # weil der Fehler nur ins Protokoll ging, lief der versprochene
+    # Kontext monatelang ins Leere. Am 18.09.2026 sind die Tabellen
+    # abgebaut; die Geraeteliste steht in der Wissensbasis (Quelle
+    # "notizen", wissen/geraete.md) und wird taeglich nachgefuehrt.
+    #
+    # In den Prompt kommt nur die knappe Liste ohne die eingebetteten
+    # Crontab-Bloecke: fremde Modelle (OpenRouter, Claude) haben keine
+    # Werkzeuge und koennen nichts nachschlagen, fuer sie ist das die
+    # einzige Quelle. Lokale Modelle haben zusaetzlich wissen_suchen.
     try:
         with db.cursor() as cur:
             cur.execute("""
-                SELECT category, label, value
-                FROM ki_localhost_cache
-                ORDER BY category, label
+                SELECT c.text
+                  FROM vec_chunk c
+                  JOIN vec_dokument d ON d.id = c.dokument_id
+                  JOIN vec_quelle   q ON q.id = d.quelle_id
+                 WHERE q.name = 'notizen' AND d.pfad = 'geraete.md'
+                   AND d.entfernt = 0
+                 ORDER BY c.nr
             """)
             rows = cur.fetchall()
         if rows:
-            lines = ['## Batch-Server localhost (ki_localhost_cache)', '']
-            cur_cat = None
-            for r in rows:
-                if r['category'] != cur_cat:
-                    cur_cat = r['category']
-                    lines.append(f"\n### {cur_cat}")
-                lines.append(f"- **{r['label']}**: {r['value']}")
-            context_blocks.append('\n'.join(lines))
+            roh = '\n'.join(r['text'] for r in rows)
+            zeilen, im_block = [], False
+            for z in roh.splitlines():
+                if z.lstrip().startswith('```'):
+                    im_block = not im_block
+                    continue
+                if not im_block:
+                    zeilen.append(z)
+            context_blocks.append(
+                '## Rechner, Adressen und Zwecke (Wissensbasis)\n'
+                + '\n'.join(zeilen).strip())
+        else:
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] Job #{job_id}: "
+                  f"geraete.md fehlt in der Wissensbasis - kein Geraetekontext",
+                  file=sys.stderr)
     except Exception as e:
-        print(f"[{datetime.now().strftime('%H:%M:%S')}] Job #{job_id}: localhost-Cache Fehler: {e}",
-              file=sys.stderr)
-
-    try:
-        with db.cursor() as cur:
-            cur.execute("""
-                SELECT ip_address, hostname, network_range, open_ports, services,
-                       device_purpose, os_guess, mac_address
-                FROM ki_infrastructure
-                ORDER BY network_range, ip_address
-            """)
-            infra_rows = cur.fetchall()
-        if infra_rows:
-            lines = ['## Netzwerk-Infrastruktur (ki_infrastructure)', '']
-            for r in infra_rows:
-                parts = [f"**{r['ip_address']}**"]
-                if r['hostname']:       parts.append(f"({r['hostname']})")
-                if r['network_range']:  parts.append(f"[{r['network_range']}]")
-                if r['device_purpose']: parts.append(f"→ {r['device_purpose']}")
-                if r['open_ports']:     parts.append(f"| Ports: {r['open_ports']}")
-                if r['services']:       parts.append(f"| Services: {r['services']}")
-                if r['os_guess']:       parts.append(f"| OS: {r['os_guess']}")
-                lines.append('  '.join(parts))
-            context_blocks.append('\n'.join(lines))
-    except Exception as e:
-        print(f"[{datetime.now().strftime('%H:%M:%S')}] Job #{job_id}: Infra-Kontext Fehler: {e}",
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] Job #{job_id}: Geraetekontext Fehler: {e}",
               file=sys.stderr)
 
     if context_blocks:
@@ -477,8 +482,11 @@ try:
             _mid = _mcfg.get('model_id') or 'local'
             if WERKZEUGE_DA:
                 _spur = []
+                # job_id mit: die Werkzeuge legen je Auftrag einen eigenen
+                # Werkstattordner an (/home/gh/werkstatt/job<N>).
                 r = poller_werkzeuge.mit_werkzeugen(
-                        prompt, system_prompt, _url, _mid, _spur.append)
+                        prompt, system_prompt, _url, _mid, _spur.append,
+                        job_id)
                 if _spur:
                     r['result'] = (r['result'] + "\n\n---\nNachgeschlagen:\n"
                                    + "\n".join(_spur))
@@ -672,21 +680,13 @@ try:
             bal_str   = f"${remaining:.4f} (von ${total:.2f} total, ${used:.6f} verbraucht)"
             print(f"[{datetime.now().strftime('%H:%M:%S')}] OpenRouter Guthaben: {bal_str}",
                   file=sys.stderr)
-            # In ki_localhost_cache persistieren
-            with db.cursor() as cur:
-                for label, val in [
-                    ('balance_usd',       f"{remaining:.6f}"),
-                    ('total_credits_usd', f"{total:.2f}"),
-                    ('total_usage_usd',   f"{used:.6f}"),
-                    ('last_job_id',       str(job_id)),
-                    ('last_updated',      datetime.now().strftime('%Y-%m-%d %H:%M:%S')),
-                ]:
-                    cur.execute("""
-                        INSERT INTO ki_localhost_cache (category, label, value)
-                        VALUES ('openrouter', %s, %s)
-                        ON DUPLICATE KEY UPDATE value=%s, updated_at=NOW()
-                    """, (label, val, val))
-            db.commit()
+            # Frueher wurde das Guthaben in ki_localhost_cache abgelegt,
+            # damit es im Kontext jedes Auftrags steht. Die Tabelle ist am
+            # 18.09.2026 abgebaut worden, und der Zweck war ohnehin dahin:
+            # der Kontextblock hat sie nie gelesen, weil er an derselben
+            # fehlenden Tabelle scheiterte. Die Zahl steht jetzt nur noch
+            # im Protokoll - wer sie braucht, liest sie dort oder fragt
+            # OpenRouter selbst.
         except Exception as e:
             print(f"[{datetime.now().strftime('%H:%M:%S')}] OpenRouter Guthaben Fehler: {e}",
                   file=sys.stderr)

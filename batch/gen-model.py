@@ -285,8 +285,8 @@ mermaid_modules = """graph LR
     end
     subgraph db["MariaDB wagodb"]
         T1[claude_pro_batch]
-        T2[ki_localhost_cache]
-        T3[ki_infrastructure]
+        T2["vec_* Wissensbasis"]
+        T3[vec_mcp_wissen]
     end
 
     D --> P
