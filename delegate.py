@@ -21,7 +21,25 @@ import urllib.request
 import urllib.error
 
 API      = "http://192.168.5.23/api/batch/api.php"
-API_KEY  = "2a61f527ded09cc2832cb49f8829f299"
+# Secrets are not in the repo: BATCH_API_KEY comes from the environment or from this file (KEY=value lines).
+ENV_FILE = os.environ.get('CPS_ENV_FILE', '/home/gh/.config/claude-pro-scheduler.env')
+
+
+def env_value(name):
+    """Value of name from the environment, else from ENV_FILE, else ''."""
+    if os.environ.get(name):
+        return os.environ[name]
+    try:
+        with open(ENV_FILE) as f:
+            for line in f:
+                k, _, v = line.strip().partition('=')
+                if k.strip() == name:
+                    return v.strip().strip('"\'')
+    except OSError:
+        pass
+    return ''
+
+API_KEY  = env_value('BATCH_API_KEY')
 HEADERS  = {"X-API-Key": API_KEY, "Content-Type": "application/json"}
 
 

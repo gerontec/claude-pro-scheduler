@@ -19,11 +19,23 @@ header('Access-Control-Allow-Origin: *');
 header('Access-Control-Allow-Headers: X-API-Key, Content-Type');
 
 // ── Auth ──────────────────────────────────────────────────
-$API_KEY = '2a61f527ded09cc2832cb49f8829f299';
+// The key is not in the repo: environment BATCH_API_KEY, else /home/gh/.config/claude-pro-scheduler.env
+// (KEY=value lines, mode 640 gh:www-data).
+function env_value(string $name): string {
+    $v = getenv($name);
+    if ($v !== false && $v !== '') return $v;
+    $file = getenv('CPS_ENV_FILE') ?: '/home/gh/.config/claude-pro-scheduler.env';
+    foreach (@file($file, FILE_IGNORE_NEW_LINES) ?: [] as $line) {
+        $parts = explode('=', trim($line), 2);
+        if (count($parts) === 2 && trim($parts[0]) === $name) return trim($parts[1], " \t\"'");
+    }
+    return '';
+}
+$API_KEY = env_value('BATCH_API_KEY');
 $given   = $_SERVER['HTTP_X_API_KEY']
          ?? $_GET['apikey']
          ?? '';
-if (!hash_equals($API_KEY, $given)) {
+if ($API_KEY === '' || !hash_equals($API_KEY, $given)) {
     http_response_code(401);
     echo json_encode(['error' => 'Unauthorized']);
     exit;

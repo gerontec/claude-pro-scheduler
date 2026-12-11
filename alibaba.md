@@ -52,12 +52,12 @@ LLM-Batch-Jobs **ohne OpenRouter** ausschließlich über den eigenen Alibaba-Acc
 ### API: `/var/www/html/api/batch/api.php`
 - `VALID_MODELS = ['qwen38','qwen-flash','LOCALP4']`
 - Default-Modell: **`qwen38`** (qwen3.8-max-preview, solange Preview-Rabatt läuft).
-- API-Key: `2a61f527ded09cc2832cb49f8829f299` (Header `X-API-Key` oder `?apikey=`).
+- API-Key: `$BATCH_API_KEY` (Header `X-API-Key` oder `?apikey=`).
 
 ### Job einreichen (Beispiel)
 ```bash
 curl -s -X POST "http://192.168.5.23/api/batch/api.php" \
-  -H "X-API-Key: 2a61f527ded09cc2832cb49f8829f299" \
+  -H "X-API-Key: $BATCH_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"prompt":"Deine Aufgabe","model":"qwen-flash"}'   # oder "qwen38"
 # Status: GET .../api.php?id=<ID>&apikey=<KEY>

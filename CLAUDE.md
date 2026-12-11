@@ -12,14 +12,16 @@ statt sie selbst zu bearbeiten. Das schont dein Kontingent und ist 54× günstig
 ## Batch-Job-System (Sub-Agent-Delegation)
 
 **API-Endpunkt:** `http://192.168.5.23/api/batch/api.php`  
-**Auth-Header:** `X-API-Key: 2a61f527ded09cc2832cb49f8829f299`  
+**Auth-Header:** `X-API-Key: $BATCH_API_KEY`  
+**Schlüssel:** steht nicht im Repo, sondern in `~/.config/claude-pro-scheduler.env` (`BATCH_API_KEY=…`);
+in der Shell auf dem dell ist `$BATCH_API_KEY` gesetzt (`~/.bashrc`).  
 **Web-UI:** `http://192.168.5.23/api/batch/`
 
 ### Job einreichen (curl)
 
 ```bash
 curl -s -X POST http://192.168.5.23/api/batch/api.php \
-  -H "X-API-Key: 2a61f527ded09cc2832cb49f8829f299" \
+  -H "X-API-Key: $BATCH_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "model":   "xiaomi",
@@ -32,7 +34,7 @@ curl -s -X POST http://192.168.5.23/api/batch/api.php \
 ### Job-Status prüfen
 
 ```bash
-curl -s "http://192.168.5.23/api/batch/api.php?id=42&full=1&apikey=2a61f527ded09cc2832cb49f8829f299"
+curl -s "http://192.168.5.23/api/batch/api.php?id=42&full=1&apikey=$BATCH_API_KEY"
 # → {"status":"done","result":"…","cost_usd":"0.000538"}
 ```
 
@@ -40,7 +42,7 @@ curl -s "http://192.168.5.23/api/batch/api.php?id=42&full=1&apikey=2a61f527ded09
 
 ```bash
 while true; do
-  STATUS=$(curl -s "http://192.168.5.23/api/batch/api.php?id=42&apikey=2a61f527ded09cc2832cb49f8829f299" \
+  STATUS=$(curl -s "http://192.168.5.23/api/batch/api.php?id=42&apikey=$BATCH_API_KEY" \
     | python3 -c "import sys,json; print(json.load(sys.stdin)['status'])")
   [ "$STATUS" = "done" ] || [ "$STATUS" = "failed" ] && break
   sleep 5
@@ -52,7 +54,7 @@ done
 ```bash
 for prompt in "Aufgabe 1" "Aufgabe 2" "Aufgabe 3"; do
   curl -s -X POST http://192.168.5.23/api/batch/api.php \
-    -H "X-API-Key: 2a61f527ded09cc2832cb49f8829f299" \
+    -H "X-API-Key: $BATCH_API_KEY" \
     -H "Content-Type: application/json" \
     -d "{\"model\":\"xiaomi\",\"prompt\":\"$prompt\"}" &
 done
