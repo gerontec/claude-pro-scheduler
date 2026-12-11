@@ -1,0 +1,9 @@
+[Unit]
+Description=Topic labels for wagodb.llm_openhandlog every 2 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=2min
+
+[Install]
+WantedBy=timers.target

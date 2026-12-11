@@ -1,0 +1,15 @@
+[Unit]
+Description=LLM logging proxy 0.0.0.0:8082 -> llama-jobs 127.0.0.1:8083, every request into wagodb.llm_openhandlog
+After=network-online.target llama-jobs.service
+Wants=llama-jobs.service
+
+[Service]
+User=gh
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /home/gh/claude-pro-scheduler/llm-openhandlog/llm_openhandlog_proxy.py
+Restart=always
+RestartSec=3
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target

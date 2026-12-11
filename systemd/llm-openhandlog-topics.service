@@ -1,0 +1,9 @@
+[Unit]
+Description=Topic for every request in wagodb.llm_openhandlog (Qwen4, waits for an idle LLM up to 15 min)
+
+[Service]
+Type=oneshot
+User=gh
+Nice=19
+TimeoutStartSec=600
+ExecStart=/usr/bin/python3 /home/gh/claude-pro-scheduler/llm-openhandlog/llm_openhandlog_topics.py
