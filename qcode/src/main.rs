@@ -35,6 +35,56 @@ fn cancelled() -> bool {
     CANCEL.load(Ordering::SeqCst)
 }
 
+// Event log: one line per event (turn, request, response, stream progress, tool, compaction, error)
+// in $QCODE_LOG or ~/.local/state/qcode/qcode.log. It shows what a turn did and why it ended, also
+// while the terminal shows nothing (e.g. the model streams the arguments of a long write_file).
+static LOG: Mutex<Option<fs::File>> = Mutex::new(None);
+
+fn log_open() -> Option<PathBuf> {
+    let path = std::env::var("QCODE_LOG").map(PathBuf::from).unwrap_or_else(|_| {
+        PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/state/qcode/qcode.log")
+    });
+    if let Some(p) = path.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    let f = fs::OpenOptions::new().create(true).append(true).open(&path).ok()?;
+    *LOG.lock().unwrap() = Some(f);
+    Some(path)
+}
+
+fn log(event: &str, detail: &str) {
+    let mut guard = LOG.lock().unwrap();
+    let Some(f) = guard.as_mut() else { return };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs() as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&secs, &mut tm) };
+    let _ = writeln!(
+        f,
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} [{}] {event} {}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        now.subsec_millis(),
+        std::process::id(),
+        detail.replace('\n', "\\n")
+    );
+}
+
+/// First `max` chars of a text for the log (char-safe).
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        format!("{}…", text.chars().take(max).collect::<String>())
+    }
+}
+
 /// Watches the terminal for a lone Esc. An arrow key also starts with Esc but sends more bytes at
 /// once; those are ignored. Canonical mode and echo are off while it runs, Ctrl-C still works.
 fn esc_watch_start() {
@@ -129,6 +179,8 @@ usage: qcode [options] [prompt...]
 With a prompt, qcode runs that one task and exits; without, it starts a REPL.
 REPL commands: /help /clear /compact /yes (toggle auto mode) /think /mcp /topic [new topic] /exit
 Esc while a turn runs cancels it (the answer, a running shell command, the remaining tool calls).
+Event log (turns, requests, stream progress every 30 s, tools, errors): $QCODE_LOG or
+~/.local/state/qcode/qcode.log.
 
 If the server is the logging proxy on the dell (wagodb.llm_openhandlog), the prompt shows the English topic
 under which the last turn is indexed there, e.g. [Weather] ❯; /topic NAME corrects it.
@@ -182,6 +234,18 @@ fn main() {
         cfg.mcp = load_mcp_servers(&mcp_config);
     }
     cfg.n_ctx.set(server_n_ctx(&cfg).unwrap_or(0));
+    log_open();
+    log(
+        "start",
+        &format!(
+            "url={} n_ctx={} mcp={} auto_yes={} cwd={}",
+            cfg.base_url,
+            cfg.n_ctx.get(),
+            cfg.mcp.len(),
+            cfg.auto_yes,
+            std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default()
+        ),
+    );
 
     let mut messages = vec![system_message(&cfg)];
     if !prompt_words.is_empty() {
@@ -353,6 +417,7 @@ fn repl(cfg: &mut Config, messages: &mut Vec<Value>) {
     if let Some(h) = &history {
         let _ = rl.save_history(h);
     }
+    log("exit", "");
 }
 
 /// Topic of a prompt from the logging proxy in front of the server (POST /openhandlog/topic): the topic the
@@ -438,6 +503,7 @@ fn compact(cfg: &Config, messages: &mut Vec<Value>, mid_turn: bool) -> Result<()
     const PER_MESSAGE: usize = 4000;
     let before = cfg.ctx_used.get();
     println!("{YELLOW}● compacting conversation ({:.1}k tokens){RESET}", before as f64 / 1000.0);
+    log("compact_start", &format!("ctx_used={before} messages={} mid_turn={mid_turn}", messages.len()));
     let last_user = messages
         .iter()
         .rev()
@@ -481,7 +547,11 @@ fn compact(cfg: &Config, messages: &mut Vec<Value>, mid_turn: bool) -> Result<()
              exact current state of the task. Be complete but compact. Write in the user's language.\n\n\
              The user's latest request (verbatim): {last_user}\n\n# Transcript\n{transcript}")}),
     ];
-    let summary = complete(cfg, &request, 3000)?;
+    let summary = complete(cfg, &request, 3000).map_err(|e| {
+        log("compact_error", &clip(&e, 500));
+        e
+    })?;
+    log("compact_end", &format!("summary_chars={}", summary.len()));
 
     let system = messages[0].clone();
     messages.clear();
@@ -501,6 +571,25 @@ fn compact(cfg: &Config, messages: &mut Vec<Value>, mid_turn: bool) -> Result<()
 
 /// One user turn: ask the model, execute requested tools, repeat until it answers without tools.
 fn run_turn(cfg: &Config, messages: &mut Vec<Value>) -> Result<(), String> {
+    let input = messages
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or("");
+    log("turn_start", &format!("messages={} input={}", messages.len(), clip(input, 300)));
+    let started = Instant::now();
+    let result = run_turn_steps(cfg, messages);
+    let how = match &result {
+        Ok(()) => "ok".to_string(),
+        Err(e) if e == CANCELLED => "cancelled (Esc)".to_string(),
+        Err(e) => format!("error: {}", clip(e, 500)),
+    };
+    log("turn_end", &format!("secs={:.1} messages={} result={how}", started.elapsed().as_secs_f64(), messages.len()));
+    result
+}
+
+fn run_turn_steps(cfg: &Config, messages: &mut Vec<Value>) -> Result<(), String> {
     for step in 0..MAX_STEPS {
         let n_ctx = cfg.n_ctx.get();
         if n_ctx > 0 && cfg.ctx_used.get() as f64 > cfg.compact_at * n_ctx as f64 {
@@ -509,7 +598,11 @@ fn run_turn(cfg: &Config, messages: &mut Vec<Value>) -> Result<(), String> {
         if cancelled() {
             return Err(CANCELLED.into());
         }
-        let reply = match chat(cfg, messages) {
+        log("request", &format!("step={step} messages={} ctx_used={}", messages.len(), cfg.ctx_used.get()));
+        let reply = match chat(cfg, messages).map_err(|e| {
+            log("chat_error", &format!("step={step} {}", clip(&e, 500)));
+            e
+        }) {
             Ok(r) => r,
             Err(e) if e == CANCELLED => {
                 // the context stays: the part already written plus a note, so user/assistant still
@@ -540,6 +633,8 @@ fn run_turn(cfg: &Config, messages: &mut Vec<Value>) -> Result<(), String> {
             let name = call["function"]["name"].as_str().unwrap_or("").to_string();
             let raw_args = call["function"]["arguments"].as_str().unwrap_or("{}");
             // every call needs a result, also those skipped after Esc
+            log("tool_start", &format!("{name} args_chars={} args={}", raw_args.len(), clip(raw_args, 300)));
+            let t0 = Instant::now();
             let result = if cancelled() {
                 CANCELLED.to_string()
             } else {
@@ -548,6 +643,15 @@ fn run_turn(cfg: &Config, messages: &mut Vec<Value>) -> Result<(), String> {
                     Err(e) => format!("error: tool arguments are not valid JSON ({e}): {raw_args}"),
                 }
             };
+            log(
+                "tool_end",
+                &format!(
+                    "{name} secs={:.1} result_chars={} result={}",
+                    t0.elapsed().as_secs_f64(),
+                    result.len(),
+                    clip(&result, 200)
+                ),
+            );
             messages.push(json!({"role": "tool", "tool_call_id": id, "content": result}));
         }
         if cancelled() {
@@ -608,8 +712,29 @@ fn chat(cfg: &Config, messages: &[Value]) -> Result<Value, String> {
     let mut speed: Option<f64> = None;
     let started = Instant::now();
     let mut out = io::stdout();
+    // progress: tool-call arguments (e.g. a whole script for write_file) are not printed, so a
+    // counter line shows that the model is still writing; the log gets a line every 30 s
+    let mut reasoning_chars = 0usize;
+    let mut finish_reason = String::new();
+    let mut got_done = false;
+    let mut progress_shown = Instant::now() - Duration::from_secs(1);
+    let mut progress_line = false;
+    let mut last_log = Instant::now();
 
     loop {
+        if last_log.elapsed() >= Duration::from_secs(30) {
+            last_log = Instant::now();
+            let args: usize = calls.iter().map(|c| c.2.len()).sum();
+            log(
+                "stream",
+                &format!(
+                    "secs={:.0} content_chars={} reasoning_chars={reasoning_chars} tool_calls={} tool_args_chars={args}",
+                    started.elapsed().as_secs_f64(),
+                    content.len(),
+                    calls.len()
+                ),
+            );
+        }
         let line = match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(l) => l?,
             Err(RecvTimeoutError::Timeout) => {
@@ -630,6 +755,7 @@ fn chat(cfg: &Config, messages: &[Value]) -> Result<Value, String> {
         let Some(data) = line.strip_prefix("data:") else { continue };
         let data = data.trim();
         if data == "[DONE]" {
+            got_done = true;
             break;
         }
         let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
@@ -648,9 +774,17 @@ fn chat(cfg: &Config, messages: &[Value]) -> Result<Value, String> {
         ) {
             cfg.ctx_used.set(p + c);
         }
+        if let Some(f) = v["choices"][0]["finish_reason"].as_str() {
+            finish_reason = f.to_string();
+        }
         let delta = &v["choices"][0]["delta"];
         if let Some(r) = delta["reasoning_content"].as_str() {
+            reasoning_chars += r.len();
             if cfg.show_reasoning && !r.is_empty() {
+                if progress_line {
+                    println!();
+                    progress_line = false;
+                }
                 if !in_reasoning {
                     print!("{DIM}");
                     in_reasoning = true;
@@ -662,6 +796,10 @@ fn chat(cfg: &Config, messages: &[Value]) -> Result<Value, String> {
         }
         if let Some(c) = delta["content"].as_str() {
             if !c.is_empty() {
+                if progress_line {
+                    println!();
+                    progress_line = false;
+                }
                 if in_reasoning {
                     print!("{RESET}\n\n");
                     in_reasoning = false;
@@ -689,6 +827,44 @@ fn chat(cfg: &Config, messages: &[Value]) -> Result<Value, String> {
                     entry.2.push_str(a);
                 }
             }
+            if progress_shown.elapsed() >= Duration::from_millis(500) {
+                progress_shown = Instant::now();
+                if in_reasoning {
+                    print!("{RESET}\n");
+                    in_reasoning = false;
+                } else if !progress_line && printed_any {
+                    println!();
+                }
+                let names: Vec<&str> = calls.iter().map(|c| c.1.as_str()).collect();
+                let args: usize = calls.iter().map(|c| c.2.len()).sum();
+                print!(
+                    "\r{DIM}… writing {} ({:.1}k chars, {:.0} s){RESET}\x1b[K",
+                    names.join(", "),
+                    args as f64 / 1000.0,
+                    started.elapsed().as_secs_f64()
+                );
+                progress_line = true;
+                printed_any = true;
+                let _ = out.flush();
+            }
+        }
+    }
+    {
+        let args: Vec<String> = calls.iter().map(|c| format!("{}({} chars)", c.1, c.2.len())).collect();
+        log(
+            "response",
+            &format!(
+                "secs={:.1} finish={} done={got_done} content_chars={} reasoning_chars={reasoning_chars} tool_calls=[{}] ctx_used={} tok_s={:.1}",
+                started.elapsed().as_secs_f64(),
+                if finish_reason.is_empty() { "-" } else { &finish_reason },
+                content.len(),
+                args.join(", "),
+                cfg.ctx_used.get(),
+                speed.unwrap_or(0.0)
+            ),
+        );
+        if !got_done {
+            log("stream_end_without_done", "the connection closed before [DONE]; the answer may be incomplete");
         }
     }
     if in_reasoning {
