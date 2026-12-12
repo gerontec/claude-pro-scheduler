@@ -207,6 +207,8 @@ fn system_message(cfg: &Config) -> Value {
          - Keep changes minimal and focused on the request; do not rewrite working code.\n\
          - Run builds/tests with run_shell to verify changes when it makes sense.\n\
          - Paths may be relative to the working directory.\n\
+         - To find a file, directory or project by name (e.g. archlang), ALWAYS search with `locate -i <name>` first\n\
+         \x20\x20(run_shell); only fall back to find if locate gives nothing. Never guess paths or give up before locate.\n\
          - Reading the web (read-only): run_shell can call `python3 /home/gh/python/webread.py`.\n\
          \x20\x20`webread.py domains` lists the allowed hosts, `webread.py get <https-url> [--any]` fetches a page,\n\
          \x20\x20`webread.py epmc \"<query>\"` searches Europe PMC. GET and https only, no cookies or credentials,\n\
